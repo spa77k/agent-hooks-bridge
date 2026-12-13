@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agent-hooks-bridge"
 version = "0.1.0"
-description = "Run your Claude Code hooks in other coding agents (Antigravity CLI, Grok Build, Cursor), unchanged."
+description = "Run your Claude Code hooks in other coding agents (Antigravity CLI, Grok Build, Cursor, OpenCode), unchanged."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.8"

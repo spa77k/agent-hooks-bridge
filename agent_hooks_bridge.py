@@ -15,11 +15,16 @@ StrReplace, web_fetch, <server>__<tool>, ...) and input keys (path, contents, ..
 payloads to Claude Code's shape, maps updatedInput keys back on the way out, and passes
 Claude Code's own payloads through untouched.
 
-    agent-hooks-bridge install agy [--project] [--pin-python]
-    agent-hooks-bridge install grok [--project] [--pin-python]
-    agent-hooks-bridge uninstall agy|grok [--project]
+OpenCode (2.x): `install opencode` writes a zero-dependency local plugin to
+`~/.config/opencode/plugins/agent-hooks-bridge.js` (or `./.opencode/plugins/` with
+`--project`). On each lifecycle/tool hook, the plugin calls `run opencode`, which
+reads your Claude Code settings files at that moment, runs the matching hooks, and
+converts their answers back to OpenCode's shape.
+
+    agent-hooks-bridge install agy|grok|opencode [--project] [--pin-python]
+    agent-hooks-bridge uninstall agy|grok|opencode [--project]
     agent-hooks-bridge list
-    agent-hooks-bridge run agy
+    agent-hooks-bridge run agy|opencode
     agent-hooks-bridge exec -- <command>
 
 Python 3.8+ standard library only.
@@ -122,6 +127,34 @@ EVENT_NAMES = {
     "permission_denied": "PermissionDenied",
 }
 
+# OpenCode tool -> (Claude Code tool, {opencode arg: Claude Code field})
+# When multiple keys map to the same Claude field, the first key is the V2 canonical name.
+OPENCODE_TOOLS = {
+    "shell": ("Bash", {"workdir": "cwd"}),
+    "bash": ("Bash", {"workdir": "cwd"}),
+    "read": ("Read", {"path": "file_path", "filePath": "file_path"}),
+    "write": ("Write", {"path": "file_path", "filePath": "file_path"}),
+    "edit": ("Edit", {
+        "path": "file_path",
+        "filePath": "file_path",
+        "oldString": "old_string",
+        "newString": "new_string",
+        "replaceAll": "replace_all",
+    }),
+    "glob": ("Glob", {}),
+    "grep": ("Grep", {"include": "glob"}),
+    "webfetch": ("WebFetch", {}),
+    "websearch": ("WebSearch", {}),
+    "subagent": ("Task", {"agent": "subagent_type"}),
+    "task": ("Task", {}),
+    "question": ("AskUserQuestion", {}),
+    "skill": ("Skill", {"id": "skill"}),
+    "todowrite": ("TodoWrite", {}),
+}
+
+OPENCODE_BUILTIN_NAMESPACES = {"opencode", "automation", "browser"}
+OPENCODE_PLUGIN_NAME = "agent-hooks-bridge.js"
+
 AGY_SUPPORTED_EVENTS = {
     "PreToolUse", "PostToolUse", "PostToolUseFailure", "UserPromptSubmit",
     "Stop", "SubagentStop", "SessionStart",
@@ -132,6 +165,13 @@ GROK_SUPPORTED_EVENTS = {
     "UserPromptSubmit", "SessionStart", "SessionEnd",
     "Stop", "StopFailure", "SubagentStart", "SubagentStop",
     "PreCompact", "PostCompact", "Notification",
+}
+
+OPENCODE_SUPPORTED_EVENTS = {
+    "PreToolUse", "PostToolUse", "PostToolUseFailure",
+    "UserPromptSubmit", "SessionStart", "SessionEnd",
+    "Stop", "StopFailure", "SubagentStop",
+    "PreCompact", "PostCompact",
 }
 
 
@@ -244,17 +284,17 @@ def if_hits(rule, tool, tool_input):
     return fnmatch.fnmatchcase(value, pattern)
 
 
-def select(hooks, event, tool=None, tool_input=None):
-    """Hooks of the event that match the tool, without duplicate commands (unwrapped for agy)."""
+def select(hooks, event, tool=None, tool_input=None, bridge="agy"):
+    """Hooks of the event that match the tool, without duplicate commands (unwrapped)."""
     seen, out = set(), []
     for matcher, hook in hooks.get(event, []):
         if tool is not None and not (matcher_hits(matcher, tool) and if_hits(hook.get("if"), tool, tool_input or {})):
             continue
         if hook.get("type", "command") != "command":
-            log("skipped a %r hook of %s: only command hooks run in agy" % (hook.get("type"), event))
+            log("skipped a %r hook of %s: only command hooks run in %s" % (hook.get("type"), event, bridge))
             continue
         if hook.get("asyncRewake"):
-            continue  # it waits in the background to wake Claude Code later; agy cannot be woken
+            continue  # it waits in the background to wake Claude Code later; external agents cannot be woken
         raw_command = hook.get("command")
         if not raw_command:
             continue
@@ -425,10 +465,10 @@ def run_one(hook, payload, env):
     return Result(command, r.returncode, r.stdout, r.stderr)
 
 
-def run_all(hooks, payload, project):
+def run_all(hooks, payload, project, bridge="agy"):
     if not hooks:
         return []
-    env = dict(os.environ, CLAUDE_PROJECT_DIR=project, AGENT_HOOKS_BRIDGE="agy")
+    env = dict(os.environ, CLAUDE_PROJECT_DIR=project, AGENT_HOOKS_BRIDGE=bridge)
     text = json.dumps(payload, ensure_ascii=False)
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(hooks))) as pool:
         return list(pool.map(lambda h: run_one(h, text, env), hooks))
@@ -594,23 +634,342 @@ def agy_fallback(event):
     return {"decision": "allow"} if event == "PreToolUse" else {}
 
 
+# ---------------------------------------------------------------- OpenCode payload conversion & handler
+
+def to_claude_tool_from_opencode(tool_name, args, tool_info=None):
+    name = tool_name or ""
+    args = args if isinstance(args, dict) else {}
+    if name in OPENCODE_TOOLS:
+        claude, fields = OPENCODE_TOOLS[name]
+        tool_input = {fields.get(k, k): v for k, v in args.items()}
+        return claude, tool_input
+    if isinstance(tool_info, dict):
+        ns = tool_info.get("namespace") or ""
+        inner = tool_info.get("name") or ""
+        if ns and inner and ns not in OPENCODE_BUILTIN_NAMESPACES and not ns.startswith("opencode."):
+            return "mcp__%s__%s" % (ns, inner), dict(args)
+    return name, dict(args)
+
+
+def to_opencode_args(tool_name, raw_input, updated):
+    """Merge Claude Code's updatedInput back into OpenCode's original input object."""
+    base = dict(raw_input) if isinstance(raw_input, dict) else {}
+    fields = OPENCODE_TOOLS.get(tool_name or "", ("", {}))[1]
+    reverse = {}
+    for src, dst in fields.items():
+        if src in base:
+            reverse[dst] = src
+        elif dst not in reverse:
+            reverse[dst] = src
+    for k, v in updated.items():
+        base[reverse.get(k, k)] = v
+    return base
+
+
+def _opencode_result_text(result):
+    if isinstance(result, str):
+        return result
+    if isinstance(result, dict):
+        if "content" in result and result["content"] is not None:
+            text = text_of(result["content"])
+            if text:
+                return text
+        output = result.get("output")
+        if isinstance(output, dict) and isinstance(output.get("output"), str):
+            return output["output"]
+        if isinstance(output, str):
+            return output
+    return ""
+
+
+def _opencode_exit_code(result):
+    if not isinstance(result, dict):
+        return None
+    output = result.get("output")
+    if isinstance(output, dict) and isinstance(output.get("exitCode"), int):
+        return output["exitCode"]
+    metadata = result.get("metadata")
+    if isinstance(metadata, dict) and isinstance(metadata.get("exit"), int):
+        return metadata["exit"]
+    return None
+
+
+def convert_opencode_transcript(messages, session, root_session):
+    """OpenCode session messages -> a Claude Code style transcript file. Returns its path."""
+    out = []
+    for i, msg in enumerate(messages or []):
+        if not isinstance(msg, dict):
+            continue
+        kind = msg.get("type")
+        if kind in ("user", "synthetic"):
+            out.append({
+                "type": "user",
+                "sessionId": root_session,
+                "message": {"role": "user", "content": text_of(msg.get("text"))},
+            })
+        elif kind == "assistant":
+            blocks = []
+            tool_results = []
+            for j, part in enumerate(msg.get("content") or []):
+                if not isinstance(part, dict):
+                    continue
+                ptype = part.get("type")
+                if ptype == "text" and part.get("text"):
+                    blocks.append({"type": "text", "text": text_of(part.get("text"))})
+                elif ptype == "tool":
+                    state = part.get("state") if isinstance(part.get("state"), dict) else {}
+                    raw_in = state.get("input") if isinstance(state.get("input"), dict) else {}
+                    tname, tinput = to_claude_tool_from_opencode(part.get("name"), raw_in)
+                    call_id = part.get("id") or ("oc_%d_%d" % (i, j))
+                    blocks.append({"type": "tool_use", "id": call_id, "name": tname, "input": tinput})
+                    status = state.get("status")
+                    if status == "completed":
+                        tool_results.append({
+                            "type": "tool_result",
+                            "tool_use_id": call_id,
+                            "content": text_of(state.get("content")),
+                            "is_error": False,
+                        })
+                    elif status == "error":
+                        err_obj = state.get("error")
+                        err_text = err_obj.get("message") if isinstance(err_obj, dict) else text_of(err_obj)
+                        tool_results.append({
+                            "type": "tool_result",
+                            "tool_use_id": call_id,
+                            "content": err_text or "",
+                            "is_error": True,
+                        })
+            if blocks:
+                out.append({
+                    "type": "assistant",
+                    "sessionId": root_session,
+                    "message": {"role": "assistant", "content": blocks},
+                })
+            if tool_results:
+                out.append({
+                    "type": "user",
+                    "sessionId": root_session,
+                    "message": {"role": "user", "content": tool_results},
+                })
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    path = os.path.join(STATE_DIR, "opencode_" + re.sub(r"[^A-Za-z0-9_-]", "_", session or "session") + ".jsonl")
+    tmp = path + ".%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as f:
+        for entry in out:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    os.replace(tmp, path)
+    return path
+
+
+def opencode_last_answer(messages):
+    """Text of the last assistant answer after the last user/synthetic message."""
+    last = None
+    for msg in messages or []:
+        if not isinstance(msg, dict):
+            continue
+        kind = msg.get("type")
+        if kind in ("user", "synthetic"):
+            last = None
+        elif kind == "assistant":
+            parts = msg.get("content") if isinstance(msg.get("content"), list) else []
+            has_tool = any(isinstance(p, dict) and p.get("type") == "tool" for p in parts)
+            texts = [text_of(p.get("text")) for p in parts if isinstance(p, dict) and p.get("type") == "text"]
+            joined = "\n".join(t for t in texts if t)
+            if joined.strip():
+                last = joined
+            elif has_tool:
+                last = None
+    return last
+
+
+def handle_opencode(data):
+    event = data.get("hookEventName")
+    session = data.get("sessionID") or ""
+    parent = data.get("parentSessionID") or ""
+    root = data.get("rootSessionID") or parent or session
+    cwd = data.get("cwd") or os.getcwd()
+    project_hint = data.get("projectDir") or ""
+    project = project_root(cwd, [project_hint] if project_hint else [])
+    hooks = load_hooks(project)
+    base = {
+        "session_id": root,
+        "transcript_path": "",
+        "cwd": cwd,
+        "permission_mode": "default",
+    }
+    if parent and session != root:
+        base["agent_id"] = session
+    if data.get("agent"):
+        base["agent_type"] = data["agent"]
+
+    def payload(name, **extra):
+        return dict(base, hook_event_name=name, **extra)
+
+    if event == "PreToolUse":
+        raw_tool = data.get("tool") or ""
+        raw_input = data.get("input") if isinstance(data.get("input"), dict) else {}
+        tool, tool_input = to_claude_tool_from_opencode(raw_tool, raw_input, data.get("toolInfo"))
+        selected = select(hooks, "PreToolUse", tool, tool_input, bridge="opencode")
+        if not selected:
+            return {}
+        results = run_all(
+            selected,
+            payload("PreToolUse", tool_name=tool, tool_input=tool_input, tool_use_id=data.get("callID") or ""),
+            project,
+            bridge="opencode",
+        )
+        reasons = [r.blocked() or r.stop_all() for r in results]
+        reasons += [
+            str(r.hso.get("permissionDecisionReason") or "denied by hook: " + r.command)
+            for r in results if r.code == 0 and r.hso.get("permissionDecision") == "deny"
+        ]
+        reasons = [x for x in reasons if x]
+        contexts = [r.context() for r in results if r.context()]
+        out = {}
+        if contexts:
+            out["additionalContext"] = "\n\n".join(contexts)
+        if reasons:
+            out["decision"] = "deny"
+            out["reason"] = "\n".join(reasons)
+            return out
+        decisions = [(r.hso.get("permissionDecision"), r.hso.get("permissionDecisionReason"))
+                     for r in results if r.code == 0 and r.hso.get("permissionDecision") in ("ask", "allow")]
+        if any(d == "ask" for d, _ in decisions):
+            out["permissionDecision"] = "ask"
+            msg = next((str(m) for d, m in decisions if d == "ask" and m), "")
+            if msg:
+                out["permissionDecisionReason"] = msg
+        elif any(d == "allow" for d, _ in decisions):
+            out["permissionDecision"] = "allow"
+        updated = {}
+        for r in results:
+            if r.code == 0 and isinstance(r.hso.get("updatedInput"), dict):
+                updated.update(r.hso["updatedInput"])
+        if updated:
+            out["updatedInput"] = to_opencode_args(raw_tool, raw_input, updated)
+        return out
+
+    if event == "PostToolUse":
+        raw_tool = data.get("tool") or ""
+        raw_input = data.get("input") if isinstance(data.get("input"), dict) else {}
+        tool, tool_input = to_claude_tool_from_opencode(raw_tool, raw_input, data.get("toolInfo"))
+        status = data.get("status") or "completed"
+        result = data.get("result")
+        error = data.get("error") or ""
+        exit_code = _opencode_exit_code(result) if raw_tool in ("shell", "bash") else None
+        failed = status == "error" or (isinstance(exit_code, int) and exit_code != 0)
+        name = "PostToolUseFailure" if failed else "PostToolUse"
+        selected = select(hooks, name, tool, tool_input, bridge="opencode")
+        if not selected:
+            return {}
+        extra = {"tool_name": tool, "tool_input": tool_input, "tool_use_id": data.get("callID") or ""}
+        if failed:
+            extra["error"] = error or _opencode_result_text(result) or ("Command exited with code %s" % exit_code)
+        else:
+            extra["tool_response"] = result if result is not None else {}
+        results = run_all(selected, payload(name, **extra), project, bridge="opencode")
+        blocks = [x for x in (r.blocked() or r.stop_all() for r in results) if x]
+        contexts = [r.context() for r in results if r.context()]
+        combined = "\n\n".join(blocks + contexts)
+        if not combined:
+            return {}
+        if status == "completed":
+            return {"appendText": combined}
+        return {"additionalContext": combined}
+
+    if event == "UserPromptSubmit":
+        selected = select(hooks, "UserPromptSubmit", bridge="opencode")
+        if not selected:
+            return {}
+        prompt = data.get("prompt") or ""
+        results = run_all(selected, payload("UserPromptSubmit", prompt=prompt), project, bridge="opencode")
+        blocks = [x for x in (r.blocked() or r.stop_all() for r in results) if x]
+        if blocks:
+            return {"blocked": True, "reason": "\n".join(blocks)}
+        contexts = [r.context(plain_stdout=True) for r in results if r.context(plain_stdout=True)]
+        return {"additionalContext": "\n\n".join(contexts)} if contexts else {}
+
+    if event == "SessionStart":
+        source = data.get("source") or "startup"
+        selected = select(hooks, "SessionStart", source, bridge="opencode")
+        if not selected:
+            return {}
+        results = run_all(selected, payload("SessionStart", source=source), project, bridge="opencode")
+        contexts = [r.context(plain_stdout=True) for r in results if r.context(plain_stdout=True)]
+        return {"additionalContext": "\n\n".join(contexts)} if contexts else {}
+
+    if event == "Stop":
+        name = "SubagentStop" if parent else "Stop"
+        selected = select(hooks, name, bridge="opencode")
+        if not selected:
+            return {}
+        messages = data.get("messages") if isinstance(data.get("messages"), list) else []
+        extra = {"stop_hook_active": bool(data.get("stopHookActive"))}
+        if messages:
+            try:
+                extra["transcript_path"] = convert_opencode_transcript(messages, session, root)
+            except OSError as e:
+                log("cannot write the converted transcript: %s" % e)
+            answer = opencode_last_answer(messages)
+            if answer is not None:
+                extra["last_assistant_message"] = answer
+        results = run_all(selected, payload(name, **extra), project, bridge="opencode")
+        if any(r.stop_all() for r in results):
+            return {}
+        blocks = [x for x in (r.blocked() for r in results) if x]
+        return {"decision": "continue", "reason": "\n".join(blocks)} if blocks else {}
+
+    if event == "PreCompact":
+        trigger = data.get("trigger") or "auto"
+        selected = select(hooks, "PreCompact", trigger, bridge="opencode")
+        if not selected:
+            return {}
+        results = run_all(selected, payload("PreCompact", trigger=trigger), project, bridge="opencode")
+        contexts = [r.context(plain_stdout=True) for r in results if r.context(plain_stdout=True)]
+        return {"additionalContext": "\n\n".join(contexts)} if contexts else {}
+
+    if event == "PostCompact":
+        trigger = data.get("trigger") or "auto"
+        selected = select(hooks, "PostCompact", trigger, bridge="opencode")
+        if selected:
+            run_all(selected, payload("PostCompact", trigger=trigger), project, bridge="opencode")
+        return {}
+
+    if event == "StopFailure":
+        selected = select(hooks, "StopFailure", bridge="opencode")
+        if selected:
+            extra = {}
+            if data.get("error") is not None:
+                extra["error"] = data["error"]
+            run_all(selected, payload("StopFailure", **extra), project, bridge="opencode")
+        return {}
+
+    if event == "SessionEnd":
+        selected = select(hooks, "SessionEnd", bridge="opencode")
+        if selected:
+            run_all(selected, payload("SessionEnd", reason=data.get("reason") or "other"), project, bridge="opencode")
+        return {}
+
+    return {}
+
+
 def cmd_run(args):
-    if args.agent != "agy":
+    if args.agent not in ("agy", "opencode"):
         log("unsupported agent for `run`: %s" % args.agent)
         sys.exit(2)
     raw = sys.stdin.read()
     try:
         data = json.loads(raw)
     except ValueError:
-        log("agy sent input that is not JSON")
+        log("%s sent input that is not JSON" % args.agent)
         print("{}")
         return
     event = data.get("hookEventName") if isinstance(data, dict) else None
     try:
-        out = handle_agy(data)
+        out = handle_agy(data) if args.agent == "agy" else handle_opencode(data)
     except Exception as e:  # a bug here must not stop the agent
-        log("internal error in %s: %r" % (event, e))
-        out = agy_fallback(event)
+        log("internal error in %s (%s): %r" % (event, args.agent, e))
+        out = agy_fallback(event) if args.agent == "agy" else {}
     print(json.dumps(out, ensure_ascii=False))
 
 
@@ -838,6 +1197,296 @@ def agy_entries(command):
     }
 
 
+def opencode_config_dir():
+    return os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "opencode")
+
+
+def opencode_plugin_file(project):
+    if project:
+        return os.path.join(project, ".opencode", "plugins", OPENCODE_PLUGIN_NAME)
+    return os.path.join(opencode_config_dir(), "plugins", OPENCODE_PLUGIN_NAME)
+
+
+def opencode_plugin_source(python_bin, script_path):
+    """Generate a zero-dependency OpenCode 2.x local plugin that delegates to `run opencode`."""
+    return (
+        "// Generated by agent-hooks-bridge. Do not edit by hand; re-run `agent-hooks-bridge install opencode`.\n"
+        'import { spawn } from "node:child_process";\n\n'
+        "const PYTHON_BIN = " + json.dumps(python_bin) + ";\n"
+        "const BRIDGE_SCRIPT = " + json.dumps(script_path) + ";\n\n"
+        "function callBridge(payload) {\n"
+        "  return new Promise((resolve) => {\n"
+        "    let settled = false;\n"
+        "    const finish = (value) => {\n"
+        "      if (!settled) {\n"
+        "        settled = true;\n"
+        "        resolve(value);\n"
+        "      }\n"
+        "    };\n"
+        "    let child;\n"
+        "    try {\n"
+        '      child = spawn(PYTHON_BIN, [BRIDGE_SCRIPT, "run", "opencode"], { stdio: ["pipe", "pipe", "pipe"] });\n'
+        "    } catch {\n"
+        "      finish({});\n"
+        "      return;\n"
+        "    }\n"
+        '    let stdout = "";\n'
+        '    child.stdout.setEncoding("utf8");\n'
+        '    child.stdout.on("data", (chunk) => { stdout += chunk; });\n'
+        '    child.on("error", () => finish({}));\n'
+        '    child.on("close", (code) => {\n'
+        "      if (code !== 0 || !stdout.trim()) {\n"
+        "        finish({});\n"
+        "        return;\n"
+        "      }\n"
+        "      try {\n"
+        "        const parsed = JSON.parse(stdout);\n"
+        '        finish(parsed && typeof parsed === "object" ? parsed : {});\n'
+        "      } catch {\n"
+        "        finish({});\n"
+        "      }\n"
+        "    });\n"
+        '    child.stdin.on("error", () => {});\n'
+        "    try {\n"
+        "      child.stdin.end(JSON.stringify(payload));\n"
+        "    } catch {\n"
+        "      finish({});\n"
+        "    }\n"
+        "  });\n"
+        "}\n\n"
+        "export default {\n"
+        '  id: "agent-hooks-bridge",\n'
+        "  async setup(ctx) {\n"
+        "    const startedSessions = new Set();\n"
+        "    const sessionStartContexts = new Map();\n"
+        "    const pendingContexts = new Map();\n"
+        "    const pendingPermissions = new Map();\n"
+        "    const stopHookActive = new Set();\n"
+        "    const ac = new AbortController();\n\n"
+        "    const pushContext = (sessionID, text) => {\n"
+        "      if (!sessionID || !text) return;\n"
+        "      const list = pendingContexts.get(sessionID) || [];\n"
+        "      list.push(text);\n"
+        "      pendingContexts.set(sessionID, list);\n"
+        "    };\n\n"
+        "    const takeContext = (sessionID) => {\n"
+        "      const list = pendingContexts.get(sessionID);\n"
+        "      if (!list || list.length === 0) return \"\";\n"
+        "      pendingContexts.delete(sessionID);\n"
+        '      return list.filter(Boolean).join("\\n\\n");\n'
+        "    };\n\n"
+        "    const getSessionMeta = async (sessionID, fallbackDir, fallbackAgent) => {\n"
+        "      const locDir = (ctx.location && ctx.location.directory) || process.cwd();\n"
+        "      const projDir = (ctx.location && ctx.location.project && ctx.location.project.directory) || locDir;\n"
+        '      let cwd = fallbackDir || locDir;\n'
+        '      let parentSessionID = "";\n'
+        "      let rootSessionID = sessionID || \"\";\n"
+        '      let agent = fallbackAgent || "";\n'
+        "      if (sessionID) {\n"
+        "        try {\n"
+        "          const info = await ctx.session.get({ sessionID });\n"
+        "          if (info) {\n"
+        "            if (info.location && info.location.directory) cwd = info.location.directory;\n"
+        "            if (info.parentID) parentSessionID = info.parentID;\n"
+        "            if (info.agent && !agent) agent = info.agent;\n"
+        "            let cur = info.parentID;\n"
+        "            for (let depth = 0; cur && depth < 4; depth++) {\n"
+        "              rootSessionID = cur;\n"
+        "              try {\n"
+        "                const p = await ctx.session.get({ sessionID: cur });\n"
+        "                cur = p && p.parentID ? p.parentID : \"\";\n"
+        "              } catch {\n"
+        "                break;\n"
+        "              }\n"
+        "            }\n"
+        "          }\n"
+        "        } catch {}\n"
+        "      }\n"
+        "      return { sessionID: sessionID || \"\", parentSessionID, rootSessionID, cwd, projectDir: projDir, agent };\n"
+        "    };\n\n"
+        "    const toolInfoOf = (ev) =>\n"
+        "      ev.info\n"
+        '        ? { name: ev.info.name || "", namespace: (ev.info.options && ev.info.options.namespace) || "" }\n'
+        "        : null;\n\n"
+        '    await ctx.session.hook("prompt", async (ev) => {\n'
+        "      stopHookActive.delete(ev.sessionID);\n"
+        "      const meta = await getSessionMeta(ev.sessionID);\n"
+        "      const resp = await callBridge({\n"
+        '        hookEventName: "UserPromptSubmit",\n'
+        "        ...meta,\n"
+        '        prompt: (ev.prompt && ev.prompt.text) || "",\n'
+        "      });\n"
+        "      if (resp.blocked) {\n"
+        '        throw new Error(resp.reason || "blocked by hook");\n'
+        "      }\n"
+        "      if (resp.additionalContext) {\n"
+        "        pushContext(ev.sessionID, resp.additionalContext);\n"
+        "      }\n"
+        "    });\n\n"
+        '    await ctx.session.hook("context", async (ev) => {\n'
+        "      if (ev.sessionID && !startedSessions.has(ev.sessionID)) {\n"
+        "        startedSessions.add(ev.sessionID);\n"
+        "        const meta = await getSessionMeta(ev.sessionID, null, ev.agent);\n"
+        "        const resp = await callBridge({\n"
+        '          hookEventName: "SessionStart",\n'
+        "          ...meta,\n"
+        '          source: "startup",\n'
+        "        });\n"
+        "        if (resp.additionalContext) {\n"
+        "          sessionStartContexts.set(ev.sessionID, resp.additionalContext);\n"
+        "        }\n"
+        "      }\n"
+        "      const startCtx = sessionStartContexts.get(ev.sessionID);\n"
+        "      if (startCtx) {\n"
+        '        ev.system.push({ type: "text", text: startCtx });\n'
+        "      }\n"
+        "      const queued = takeContext(ev.sessionID);\n"
+        "      if (queued) {\n"
+        '        ev.system.push({ type: "text", text: queued });\n'
+        "      }\n"
+        "    });\n\n"
+        '    await ctx.tool.hook("execute.before", async (ev) => {\n'
+        "      const meta = await getSessionMeta(ev.sessionID, null, ev.agent);\n"
+        "      const resp = await callBridge({\n"
+        '        hookEventName: "PreToolUse",\n'
+        "        ...meta,\n"
+        "        tool: ev.tool,\n"
+        "        toolInfo: toolInfoOf(ev),\n"
+        "        callID: ev.id,\n"
+        "        codemode: Boolean(ev.codemode),\n"
+        "        input: ev.input,\n"
+        "      });\n"
+        "      if (resp.additionalContext) {\n"
+        "        pushContext(ev.sessionID, resp.additionalContext);\n"
+        "      }\n"
+        '      if (resp.decision === "deny") {\n'
+        '        throw new Error(resp.reason || "blocked by hook");\n'
+        "      }\n"
+        '      if (resp.updatedInput && typeof resp.updatedInput === "object") {\n'
+        "        ev.input = resp.updatedInput;\n"
+        "      }\n"
+        '      if (resp.permissionDecision === "ask" || resp.permissionDecision === "allow") {\n'
+        "        pendingPermissions.set(ev.id, {\n"
+        "          effect: resp.permissionDecision,\n"
+        "          message: resp.permissionDecisionReason || undefined,\n"
+        "        });\n"
+        "      }\n"
+        "    });\n\n"
+        '    await ctx.permission.hook("evaluate", (ev) => {\n'
+        '      if (ev.source && ev.source.type === "tool" && pendingPermissions.has(ev.source.id)) {\n'
+        "        const p = pendingPermissions.get(ev.source.id);\n"
+        "        pendingPermissions.delete(ev.source.id);\n"
+        "        ev.effect = p.effect;\n"
+        "        if (p.message) ev.message = p.message;\n"
+        "      }\n"
+        "    });\n\n"
+        '    await ctx.tool.hook("execute.after", async (ev) => {\n'
+        "      pendingPermissions.delete(ev.id);\n"
+        "      const meta = await getSessionMeta(ev.sessionID, null, ev.agent);\n"
+        "      const payload = {\n"
+        '        hookEventName: "PostToolUse",\n'
+        "        ...meta,\n"
+        "        tool: ev.tool,\n"
+        "        toolInfo: toolInfoOf(ev),\n"
+        "        callID: ev.id,\n"
+        "        codemode: Boolean(ev.codemode),\n"
+        "        input: ev.input,\n"
+        "        status: ev.status,\n"
+        "      };\n"
+        '      if (ev.status === "completed") {\n'
+        "        payload.result = ev.result;\n"
+        "      } else {\n"
+        '        payload.error = ev.error ? (typeof ev.error === "string" ? ev.error : (ev.error.message || String(ev.error))) : "tool execution failed";\n'
+        "      }\n"
+        "      const resp = await callBridge(payload);\n"
+        '      if (ev.status === "completed" && resp.appendText) {\n'
+        "        const cur = ev.result && ev.result.content;\n"
+        "        let nextContent;\n"
+        "        if (Array.isArray(cur)) {\n"
+        '          nextContent = [...cur, { type: "text", text: resp.appendText }];\n'
+        '        } else if (typeof cur === "string") {\n'
+        '          nextContent = cur ? cur + "\\n\\n" + resp.appendText : resp.appendText;\n'
+        "        } else {\n"
+        '          nextContent = [{ type: "text", text: resp.appendText }];\n'
+        "        }\n"
+        "        ev.result = { ...(ev.result || {}), content: nextContent };\n"
+        "      }\n"
+        "      if (resp.additionalContext) {\n"
+        "        pushContext(ev.sessionID, resp.additionalContext);\n"
+        "      }\n"
+        "    });\n\n"
+        '    await ctx.session.hook("compaction", async (ev) => {\n'
+        "      const meta = await getSessionMeta(ev.sessionID, null, ev.agent);\n"
+        "      const resp = await callBridge({\n"
+        '        hookEventName: "PreCompact",\n'
+        "        ...meta,\n"
+        '        trigger: "auto",\n'
+        "      });\n"
+        "      if (resp.additionalContext) {\n"
+        '        ev.system.push({ type: "text", text: resp.additionalContext });\n'
+        "      }\n"
+        "    });\n\n"
+        "    try {\n"
+        '      await ctx.session.hook("experimental.idle", async (ev) => {\n'
+        "        if (Array.isArray(ev.background) && ev.background.some((b) => b && b.sessionID === ev.sessionID)) {\n"
+        "          return;\n"
+        "        }\n"
+        "        const meta = await getSessionMeta(ev.sessionID);\n"
+        "        let messages = [];\n"
+        "        try {\n"
+        "          messages = await ctx.session.context({ sessionID: ev.sessionID });\n"
+        "        } catch {}\n"
+        "        const wasActive = stopHookActive.has(ev.sessionID);\n"
+        "        const resp = await callBridge({\n"
+        '          hookEventName: "Stop",\n'
+        "          ...meta,\n"
+        "          stopHookActive: wasActive,\n"
+        "          messages,\n"
+        "        });\n"
+        '        if (resp.decision === "continue" && resp.reason) {\n'
+        "          stopHookActive.add(ev.sessionID);\n"
+        "          await ctx.session.synthetic({ sessionID: ev.sessionID, text: resp.reason });\n"
+        "        } else {\n"
+        "          stopHookActive.delete(ev.sessionID);\n"
+        "        }\n"
+        "      });\n"
+        "    } catch {}\n\n"
+        "    void (async () => {\n"
+        "      try {\n"
+        "        for await (const ev of ctx.event.subscribe({\n"
+        '          types: ["session.deleted", "session.execution.failed", "session.compaction.ended"],\n'
+        "          signal: ac.signal,\n"
+        "        })) {\n"
+        '          const sid = (ev.data && ev.data.sessionID) || "";\n'
+        "          const loc = (ev.location && ev.location.directory) || null;\n"
+        '          if (ev.type === "session.deleted") {\n'
+        "            startedSessions.delete(sid);\n"
+        "            sessionStartContexts.delete(sid);\n"
+        "            pendingContexts.delete(sid);\n"
+        "            stopHookActive.delete(sid);\n"
+        "            const meta = await getSessionMeta(sid, loc);\n"
+        '            await callBridge({ hookEventName: "SessionEnd", ...meta, reason: "other" });\n'
+        '          } else if (ev.type === "session.execution.failed") {\n'
+        "            stopHookActive.delete(sid);\n"
+        "            const meta = await getSessionMeta(sid, loc);\n"
+        '            await callBridge({ hookEventName: "StopFailure", ...meta, error: ev.data && ev.data.error });\n'
+        '          } else if (ev.type === "session.compaction.ended") {\n'
+        "            const meta = await getSessionMeta(sid, loc);\n"
+        "            await callBridge({\n"
+        '              hookEventName: "PostCompact",\n'
+        "              ...meta,\n"
+        '              trigger: (ev.data && ev.data.reason) || "auto",\n'
+        "            });\n"
+        "          }\n"
+        "        }\n"
+        "      } catch {}\n"
+        "    })();\n\n"
+        "    return () => ac.abort();\n"
+        "  },\n"
+        "};\n"
+    )
+
+
 def grok_target_settings(project):
     if project:
         candidates = [
@@ -944,6 +1593,18 @@ def cmd_install(args):
             print("bridge script: %s" % target)
         return
 
+    if args.agent == "opencode":
+        path = opencode_plugin_file(project)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if os.path.exists(path):
+            shutil.copyfile(path, path + ".bak")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(opencode_plugin_source(python_bin, target))
+        print("installed (opencode): %s -> %s" % (path, target))
+        count = sum(len(v) for v in load_hooks(project or os.getcwd()).values())
+        print("Claude Code hooks found now: %d (run `%s list` to see them)" % (count, CLI_NAME))
+        return
+
 
 def cmd_uninstall(args):
     project = os.getcwd() if args.project else None
@@ -980,6 +1641,15 @@ def cmd_uninstall(args):
             print("nothing to unwrap")
         return
 
+    if args.agent == "opencode":
+        path = opencode_plugin_file(project)
+        if not os.path.exists(path):
+            print("nothing to remove: %s does not exist" % path)
+            return
+        os.remove(path)
+        print("removed %s" % path)
+        return
+
 
 def cmd_list(_args):
     project = project_root(os.getcwd(), [])
@@ -996,11 +1666,17 @@ def cmd_list(_args):
             notes.append("agy: unsupported event")
         if event not in GROK_SUPPORTED_EVENTS:
             notes.append("grok: unsupported event")
+        if event not in OPENCODE_SUPPORTED_EVENTS:
+            notes.append("opencode: unsupported event")
         suffix = ("   (%s)" % "; ".join(notes)) if notes else ""
         print("\n%s%s" % (event, suffix))
         for matcher, hook in items:
             agy_matched = (
                 [k for k, v in AGY_TOOLS.items() if matcher_hits(matcher, v[0])]
+                if matcher not in ("", "*") else ["*"]
+            )
+            opencode_matched = (
+                [k for k, v in OPENCODE_TOOLS.items() if matcher_hits(matcher, v[0])]
                 if matcher not in ("", "*") else ["*"]
             )
             kind = hook.get("type", "command")
@@ -1009,18 +1685,24 @@ def cmd_list(_args):
             line = base_command(raw_cmd) if kind == "command" else "(%s hook)" % kind
             tags = []
             if kind != "command":
-                tags.append("agy: skipped")
+                tags.append("agy/opencode: skipped")
             else:
                 if wrapped:
                     tags.append("grok: wrapped")
                 else:
                     tags.append("grok: not wrapped")
                 if hook.get("asyncRewake"):
-                    tags.append("agy: skipped (asyncRewake)")
+                    tags.append("agy/opencode: skipped (asyncRewake)")
                 if hook.get("if"):
                     tags.append("grok: skipped (if rule)")
             tag_text = "   [%s]" % ", ".join(tags) if tags else ""
-            print("  [%s -> agy: %s] %s%s" % (matcher or "*", ", ".join(agy_matched) or "-", line, tag_text))
+            print("  [%s -> agy: %s; opencode: %s] %s%s" % (
+                matcher or "*",
+                ", ".join(agy_matched) or "-",
+                ", ".join(opencode_matched) or "-",
+                line,
+                tag_text,
+            ))
 
 
 def main():
@@ -1028,8 +1710,8 @@ def main():
     parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p = sub.add_parser("run", help="hook entry point called by an agent (e.g. agy)")
-    p.add_argument("agent", choices=["agy"], help="agent calling this bridge")
+    p = sub.add_parser("run", help="hook entry point called by an agent (agy, opencode)")
+    p.add_argument("agent", choices=["agy", "opencode"], help="agent calling this bridge")
     p.set_defaults(func=cmd_run)
 
     p = sub.add_parser("exec", help="wrapper that normalizes Grok Build / Cursor payloads for a hook")
@@ -1037,13 +1719,13 @@ def main():
     p.set_defaults(func=cmd_exec)
 
     p = sub.add_parser("install", help="install the bridge for an agent")
-    p.add_argument("agent", choices=["agy", "grok"], help="target agent")
+    p.add_argument("agent", choices=["agy", "grok", "opencode"], help="target agent")
     p.add_argument("--project", action="store_true", help="install for the current project only")
     p.add_argument("--pin-python", action="store_true", help="call this Python by absolute path instead of python3")
     p.set_defaults(func=cmd_install)
 
     p = sub.add_parser("uninstall", help="remove the bridge for an agent")
-    p.add_argument("agent", choices=["agy", "grok"], help="target agent")
+    p.add_argument("agent", choices=["agy", "grok", "opencode"], help="target agent")
     p.add_argument("--project", action="store_true", help="uninstall for the current project only")
     p.set_defaults(func=cmd_uninstall)
 
