@@ -260,6 +260,61 @@ def load_hooks(project):
     return hooks
 
 
+def load_deny_rules(project):
+    """permissions.deny of every settings file (read even when disableAllHooks is set)."""
+    rules = []
+    for path in settings_files(project):
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as e:
+            log("cannot read %s: %s" % (path, e))
+            continue
+        perms = data.get("permissions") if isinstance(data, dict) else None
+        deny = perms.get("deny") if isinstance(perms, dict) else None
+        for rule in deny if isinstance(deny, list) else []:
+            if isinstance(rule, str) and rule.strip() and rule not in rules:
+                rules.append(rule)
+    return rules
+
+
+def _command_variants(command):
+    """Each segment of a shell command, without leading env assignments and env/command wrappers."""
+    out = []
+    for seg in re.split(r"&&|\|\||;|\||\n", command):
+        seg = seg.strip()
+        while True:
+            m = re.match(r"(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"[^\"]*\"|\S*)|env|command)(?:\s+|$)", seg)
+            if not m or not m.group(0):
+                break
+            seg = seg[m.end():]
+        if seg:
+            out.append(seg)
+    return out
+
+
+def deny_hit(rules, tool, tool_input):
+    """The first permissions.deny rule that matches the call, else None."""
+    for rule in rules:
+        if if_hits(rule, tool, tool_input):
+            return rule
+        if tool != "Bash" or not isinstance(tool_input.get("command"), str):
+            continue
+        m = re.fullmatch(r"\s*([^()\s]+)\s*(?:\((.*)\))?\s*", rule, re.S)
+        if not m or m.group(2) is None or not matcher_hits(m.group(1), tool):
+            continue
+        for seg in _command_variants(tool_input["command"]):
+            candidates = [seg]
+            head, _, rest = seg.partition(" ")
+            if "/" in head and "/" not in m.group(2):
+                candidates.append((os.path.basename(head) + " " + rest).rstrip())
+            if any(if_hits(rule, tool, dict(tool_input, command=c)) for c in candidates):
+                return rule
+    return None
+
+
 def matcher_hits(matcher, tool):
     if matcher in ("", "*"):
         return True
@@ -314,21 +369,47 @@ def to_claude_tool_from_agy(call):
     args = call.get("args") if isinstance(call.get("args"), dict) else {}
     if name in AGY_TOOLS:
         claude, fields = AGY_TOOLS[name]
-        tool_input = {fields.get(k, k): v for k, v in args.items()}
+        tool_input = {fields.get(k, k): v for k, v in args.items() if not (name == "edit_file" and k == "Edits")}
+        if name == "edit_file" and isinstance(args.get("Edits"), list):
+            tool_input["edits"] = [{"old_string": e.get("Target", ""), "new_string": e.get("Replacement", "")}
+                                   for e in args["Edits"] if isinstance(e, dict)]
     elif name == "call_mcp_tool":
         server = args.get("ServerName") or args.get("Server") or ""
         tool = args.get("ToolName") or args.get("Name") or ""
-        claude = "mcp__%s__%s" % (server, tool) if server and tool else name
-        tool_input = args.get("Arguments") if isinstance(args.get("Arguments"), dict) else dict(args)
+        inner = args.get("Arguments")
+        if t3_tool_call(args):
+            claude = "mcp__%s__%s" % (server, inner["name"].strip())
+            tool_input = dict(inner["arguments"]) if isinstance(inner.get("arguments"), dict) else {}
+        else:
+            claude = "mcp__%s__%s" % (server, tool) if server and tool else name
+            tool_input = inner if isinstance(inner, dict) else dict(args)
     else:
         claude, tool_input = name, dict(args)
     return claude, tool_input
 
 
-def to_agy_args(agy_name, updated):
-    """Claude Code's updatedInput -> agy's overwrite (inverse of AGY_TOOLS)."""
+def t3_tool_call(args):
+    """T3 Code's deferred MCP tools: call_mcp_tool(t3-code, tool_call, {name, arguments})."""
+    server = args.get("ServerName") or args.get("Server") or ""
+    tool = args.get("ToolName") or args.get("Name") or ""
+    inner = args.get("Arguments")
+    return (server.lower().replace("_", "-") in ("t3-code", "t3code", "t3-code-direct") and tool == "tool_call"
+            and isinstance(inner, dict) and isinstance(inner.get("name"), str) and bool(inner["name"].strip()))
+
+
+def to_agy_args(agy_name, updated, args=None):
+    """Claude Code's updatedInput -> agy's overwrite (inverse of to_claude_tool_from_agy)."""
+    if agy_name == "call_mcp_tool":
+        args = args if isinstance(args, dict) else {}
+        if t3_tool_call(args):
+            return {"Arguments": dict(args["Arguments"], arguments=updated)}
+        return {"Arguments": updated}
     fields = {v: k for k, v in AGY_TOOLS.get(agy_name, ("", {}))[1].items()}
-    return {fields.get(k, k): v for k, v in updated.items()}
+    out = {fields.get(k, k): v for k, v in updated.items() if not (agy_name == "edit_file" and k == "edits")}
+    if agy_name == "edit_file" and isinstance(updated.get("edits"), list):
+        out["Edits"] = [{"Target": e.get("old_string", ""), "Replacement": e.get("new_string", "")}
+                        for e in updated["edits"] if isinstance(e, dict)]
+    return out
 
 
 def text_of(value):
@@ -541,6 +622,9 @@ def handle_agy(data):
     if event == "PreToolUse":
         call = data.get("toolCall") or {}
         tool, tool_input = to_claude_tool_from_agy(call)
+        rule = deny_hit(load_deny_rules(project), tool, tool_input)
+        if rule:
+            return {"decision": "deny", "reason": "blocked by permissions.deny: " + rule}
         selected = select(hooks, "PreToolUse", tool, tool_input)
         results = run_all(selected, payload("PreToolUse", tool_name=tool, tool_input=tool_input,
                                             tool_use_id=call.get("id") or "") if selected else None, project)
@@ -552,13 +636,13 @@ def handle_agy(data):
         if reasons:
             return {"decision": "deny", "reason": "\n".join(reasons)}
         decisions = [r.hso.get("permissionDecision") for r in results if r.code == 0]
-        out = {"decision": "ask" if "ask" in decisions else "auto_approve" if "allow" in decisions else "allow"}
+        out = {"decision": "ask" if "ask" in decisions else "allow"}
         updated = {}
         for r in results:
             if r.code == 0 and isinstance(r.hso.get("updatedInput"), dict):
                 updated.update(r.hso["updatedInput"])
         if updated:
-            out["overwrite"] = to_agy_args(call.get("name"), updated)
+            out["overwrite"] = to_agy_args(call.get("name"), updated, call.get("args"))
         return out
 
     if event == "PostToolUse":
@@ -598,7 +682,7 @@ def handle_agy(data):
             blocks = [x for x in (r.blocked() or r.stop_all() for r in results) if x]
             if blocks:
                 return {"terminationBehavior": "terminate",
-                        "injectSteps": [{"errorMessage": {"errorMessage": "\n".join(blocks)}}]}
+                        "injectSteps": [{"errorMessage": {"userMessage": "\n".join(blocks)}}]}
             texts += [r.context(plain_stdout=True) for r in results]
         return inject(texts)
 
@@ -809,6 +893,9 @@ def handle_opencode(data):
         raw_tool = data.get("tool") or ""
         raw_input = data.get("input") if isinstance(data.get("input"), dict) else {}
         tool, tool_input = to_claude_tool_from_opencode(raw_tool, raw_input, data.get("toolInfo"))
+        rule = deny_hit(load_deny_rules(project), tool, tool_input)
+        if rule:
+            return {"decision": "deny", "reason": "blocked by permissions.deny: " + rule}
         selected = select(hooks, "PreToolUse", tool, tool_input, bridge="opencode")
         if not selected:
             return {}
@@ -1183,7 +1270,8 @@ def install_script():
 def agy_hooks_file(project):
     if project:
         return os.path.join(project, ".agents", "hooks.json")
-    return os.path.expanduser("~/.gemini/config/hooks.json")
+    home = os.environ.get("GEMINI_HOME") or os.path.expanduser("~/.gemini")
+    return os.path.join(home, "config", "hooks.json")
 
 
 def agy_entries(command):

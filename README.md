@@ -27,7 +27,7 @@ Installing for `agy`, `grok`, and `opencode` at the same time is supported: `run
 ### With `uv`
 
 ```bash
-# Antigravity CLI (agy) — global (~/.gemini/config/hooks.json)
+# Antigravity CLI (agy) — global ($GEMINI_HOME/config/hooks.json, default ~/.gemini)
 uvx --from git+https://github.com/spa77k/agent-hooks-bridge agent-hooks-bridge install agy
 
 # Antigravity CLI (agy) — current project only (./.agents/hooks.json)
@@ -85,20 +85,20 @@ python3 agent_hooks_bridge.py install opencode
 |---|---|---|
 | `run_command` | `Bash` | `CommandLine` → `command`, `Cwd` → `cwd`, `toolSummary` → `description` |
 | `write_file` | `Write` | `Path` → `file_path`, `Content` → `content` |
-| `edit_file` | `Edit` | `Path` → `file_path`, `Target` → `old_string`, `Replacement` → `new_string` |
+| `edit_file` | `Edit` | `Path` → `file_path`, `Target` → `old_string`, `Replacement` → `new_string`; `Edits` → `edits` (`[{old_string, new_string}]`) |
 | `read_file` | `Read` | `Path` → `file_path` |
 | `search_web` | `WebSearch` | Passed through unchanged |
 | `read_url_content` | `WebFetch` | `Url` → `url` |
 | `invoke_subagent` | `Task` | `Prompt` → `prompt`, `TypeName` → `subagent_type`, `Role` → `description` |
-| `call_mcp_tool` | `mcp__<ServerName>__<ToolName>` | `Arguments` object becomes `tool_input` |
+| `call_mcp_tool` | `mcp__<ServerName>__<ToolName>` | `Arguments` object becomes `tool_input`. T3 Code's deferred-tool wrapper (`ServerName: "t3-code"`, `ToolName: "tool_call"`) becomes `mcp__t3-code__<Arguments.name>` with `Arguments.arguments` as `tool_input` |
 
 #### Events & outputs
 
 | `agy` event | Claude Code event | Behavior |
 |---|---|---|
-| `PreToolUse` | `PreToolUse` | Matches `matcher` and `if` rules; exit `2` / `decision: "block"` / `permissionDecision: "deny"` → `deny`; `updatedInput` mapped back to `overwrite` |
+| `PreToolUse` | `PreToolUse` | Denies calls matching `permissions.deny` before running hooks; matches `matcher` and `if` rules; exit `2` / `decision: "block"` / `permissionDecision: "deny"` → `deny`; `permissionDecision: "ask"` / `"allow"` → `ask` / `allow`; `updatedInput` mapped back to `overwrite` |
 | `PostToolUse` | `PostToolUse` / `PostToolUseFailure` | Routes to `PostToolUseFailure` on `error` or `Command exited with code [1-9]`; blocks append to `overwriteResult` or stash for next `PreInvocation` |
-| `PreInvocation` | `UserPromptSubmit` | Fires on the root conversation's first invocation (`invocationNum == 0`); injects stashed `additionalContext` on every invocation |
+| `PreInvocation` | `UserPromptSubmit` | Fires on the root conversation's first invocation (`invocationNum == 0`); a block terminates with `errorMessage.userMessage`; injects stashed `additionalContext` on every invocation |
 | `SessionStart` | `SessionStart` | Runs with `source: "startup"` and injects context via `injectSteps` |
 | `Stop` | `Stop` / `SubagentStop` | Routes to `SubagentStop` when `conversationId != rootConversationId`; converts `agy` transcript to Claude Code JSONL, waits up to 3s for `last_assistant_message`, and sets `stop_hook_active` from `continuationActive` or `executionNum > 0` |
 
@@ -154,7 +154,7 @@ python3 agent_hooks_bridge.py install opencode
 
 | OpenCode hook / event | Claude Code event | Behavior |
 |---|---|---|
-| `tool.hook("execute.before")` + `permission.hook("evaluate")` | `PreToolUse` | Matches `matcher` and `if` rules; exit `2` / `decision: "block"` / `permissionDecision: "deny"` throws to block; `permissionDecision: "ask"` / `"allow"` applies in the following `permission.evaluate`; `updatedInput` merges back into `event.input` with original keys |
+| `tool.hook("execute.before")` + `permission.hook("evaluate")` | `PreToolUse` | Blocks calls matching `permissions.deny` before running hooks; matches `matcher` and `if` rules; exit `2` / `decision: "block"` / `permissionDecision: "deny"` throws to block; `permissionDecision: "ask"` / `"allow"` applies in the following `permission.evaluate`; `updatedInput` merges back into `event.input` with original keys |
 | `tool.hook("execute.after")` | `PostToolUse` / `PostToolUseFailure` | Routes to `PostToolUseFailure` on `status === "error"` or non-zero `shell` exit code; blocks and `additionalContext` append to `result.content` (or inject into the next `session.context` on error) |
 | `session.hook("prompt")` + `session.hook("context")` | `UserPromptSubmit` | Throws to reject blocked prompts; plain stdout and `additionalContext` inject into the next `session.context` `system` parts |
 | `session.hook("context")` (first call per session) | `SessionStart` | Runs once with `source: "startup"` and injects returned context into the session's `system` parts |

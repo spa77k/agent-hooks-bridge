@@ -27,7 +27,7 @@ Claude Code のフックは `~/.claude/settings.json`（および `.claude/setti
 ### `uv` がある場合
 
 ```bash
-# Antigravity CLI（agy）— グローバル（~/.gemini/config/hooks.json）
+# Antigravity CLI（agy）— グローバル（$GEMINI_HOME/config/hooks.json、既定は ~/.gemini）
 uvx --from git+https://github.com/spa77k/agent-hooks-bridge agent-hooks-bridge install agy
 
 # Antigravity CLI（agy）— 現在のプロジェクトだけ（./.agents/hooks.json）
@@ -85,20 +85,20 @@ python3 agent_hooks_bridge.py install opencode
 |---|---|---|
 | `run_command` | `Bash` | `CommandLine` → `command`、`Cwd` → `cwd`、`toolSummary` → `description` |
 | `write_file` | `Write` | `Path` → `file_path`、`Content` → `content` |
-| `edit_file` | `Edit` | `Path` → `file_path`、`Target` → `old_string`、`Replacement` → `new_string` |
+| `edit_file` | `Edit` | `Path` → `file_path`、`Target` → `old_string`、`Replacement` → `new_string`、`Edits` → `edits`（`[{old_string, new_string}]`） |
 | `read_file` | `Read` | `Path` → `file_path` |
 | `search_web` | `WebSearch` | そのまま渡す |
 | `read_url_content` | `WebFetch` | `Url` → `url` |
 | `invoke_subagent` | `Task` | `Prompt` → `prompt`、`TypeName` → `subagent_type`、`Role` → `description` |
-| `call_mcp_tool` | `mcp__<ServerName>__<ToolName>` | `Arguments` オブジェクトを `tool_input` に渡す |
+| `call_mcp_tool` | `mcp__<ServerName>__<ToolName>` | `Arguments` オブジェクトを `tool_input` に渡す。T3 Code の遅延ロード用ラッパー（`ServerName: "t3-code"`・`ToolName: "tool_call"`）は `mcp__t3-code__<Arguments.name>` とし、`Arguments.arguments` を `tool_input` に渡す |
 
 #### イベントと出力
 
 | `agy` のイベント | Claude Code のイベント | 挙動 |
 |---|---|---|
-| `PreToolUse` | `PreToolUse` | 変換後のツール名と引数で `matcher`・`if` を判定。終了コード `2`・`decision: "block"`・`permissionDecision: "deny"` は `deny` に変換し、`updatedInput` は `overwrite` へ逆変換 |
+| `PreToolUse` | `PreToolUse` | `permissions.deny` に当たる呼び出しはフックを動かす前に `deny`。変換後のツール名と引数で `matcher`・`if` を判定。終了コード `2`・`decision: "block"`・`permissionDecision: "deny"` は `deny`、`permissionDecision: "ask"` / `"allow"` は `ask` / `allow` に変換し、`updatedInput` は `overwrite` へ逆変換 |
 | `PostToolUse` | `PostToolUse` / `PostToolUseFailure` | `error` があるか `result` が `Command exited with code [1-9]` で始まるときは `PostToolUseFailure` を実行。ブロック理由や `additionalContext` は `overwriteResult` または次の `PreInvocation` へ渡す |
-| `PreInvocation` | `UserPromptSubmit` | ルート会話の初回（`invocationNum == 0`）に実行し、2 回目以降も退避済みの `additionalContext` を注入 |
+| `PreInvocation` | `UserPromptSubmit` | ルート会話の初回（`invocationNum == 0`）に実行し、ブロック時は `errorMessage.userMessage` を付けて終了。2 回目以降も退避済みの `additionalContext` を注入 |
 | `SessionStart` | `SessionStart` | `source: "startup"` で実行し、`injectSteps` で文脈を注入 |
 | `Stop` | `Stop` / `SubagentStop` | `conversationId != rootConversationId` なら `SubagentStop`。会話ログを Claude Code 形式 JSONL に変換し、最終応答の書き出しを最大 3 秒待って `last_assistant_message` を補完。`continuationActive` または `executionNum > 0` から `stop_hook_active` を設定 |
 
@@ -154,7 +154,7 @@ python3 agent_hooks_bridge.py install opencode
 
 | OpenCode のフック / イベント | Claude Code のイベント | 挙動 |
 |---|---|---|
-| `tool.hook("execute.before")` + `permission.hook("evaluate")` | `PreToolUse` | 変換後のツール名と引数で `matcher`・`if` を判定。終了コード `2`・`decision: "block"`・`permissionDecision: "deny"` は例外送出でブロック。`permissionDecision: "ask"` / `"allow"` は直後の `permission.evaluate` へ反映し、`updatedInput` は元のキー名へ逆変換して `event.input` にマージ |
+| `tool.hook("execute.before")` + `permission.hook("evaluate")` | `PreToolUse` | `permissions.deny` に当たる呼び出しはフックを動かす前にブロック。変換後のツール名と引数で `matcher`・`if` を判定。終了コード `2`・`decision: "block"`・`permissionDecision: "deny"` は例外送出でブロック。`permissionDecision: "ask"` / `"allow"` は直後の `permission.evaluate` へ反映し、`updatedInput` は元のキー名へ逆変換して `event.input` にマージ |
 | `tool.hook("execute.after")` | `PostToolUse` / `PostToolUseFailure` | `status === "error"` または `shell` の非 0 終了時は `PostToolUseFailure` を実行。ブロック理由や `additionalContext` は `result.content` へ追記（エラー時は次の `session.context` へ注入） |
 | `session.hook("prompt")` + `session.hook("context")` | `UserPromptSubmit` | ブロック時は例外送出でプロンプト受理を中止。平文 stdout・`additionalContext` は次の `session.context` の `system` に注入 |
 | `session.hook("context")`（セッション初回） | `SessionStart` | `source: "startup"` で 1 回実行し、返った文脈をそのセッションの `system` に注入 |

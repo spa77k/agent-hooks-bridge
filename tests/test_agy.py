@@ -98,9 +98,66 @@ class AdapterTest(unittest.TestCase):
             "print(json.dumps({'hookSpecificOutput': out}))\n")}]}]})
         self.assertEqual(self.pre("run_command", {"CommandLine": "deny"}), {"decision": "deny", "reason": "because deny"})
         self.assertEqual(self.pre("run_command", {"CommandLine": "ask"}), {"decision": "ask"})
-        self.assertEqual(self.pre("run_command", {"CommandLine": "ok"}), {"decision": "auto_approve"})
+        self.assertEqual(self.pre("run_command", {"CommandLine": "ok"}), {"decision": "allow"})
         self.assertEqual(self.pre("run_command", {"CommandLine": "fix"}),
                          {"decision": "allow", "overwrite": {"CommandLine": "fixed"}})
+
+    def test_permissions_deny(self):
+        cmd = self.hook("pass\n")
+        self.settings({"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": cmd}]}]},
+                      extra={"permissions": {"deny": ["Bash(bw:*)", "Bash(*/bwcl-touchid*)",
+                                                      "Bash(security find-generic-password:*)", "Edit(*.env)"]}})
+        self.settings({}, "project", {"disableAllHooks": True, "permissions": {"deny": ["Bash(rm -rf:*)"]}})
+        for c in ["bw get password x", "ls && bw list", "FOO=1 env bw get", "echo | command bw x",
+                  "cd /tmp; /opt/homebrew/bin/bw unlock", "x\n  security find-generic-password -s a",
+                  "~/.local/bin/bwcl-touchid get", "rm -rf /"]:
+            out = self.pre("run_command", {"CommandLine": c})
+            self.assertEqual(out["decision"], "deny", c)
+            self.assertTrue(out["reason"].startswith("blocked by permissions.deny: "), out)
+        self.assertEqual(self.pre("edit_file", {"Path": "/p/.env", "Target": "a", "Replacement": "b"})["decision"], "deny")
+        self.assertEqual(self.pre("run_command", {"CommandLine": "echo bw"}), {"decision": "allow"})
+        self.assertEqual(self.seen(), [])  # denied before hooks; disableAllHooks keeps hooks off
+
+    def test_edit_file_multiple_edits(self):
+        self.settings({"PreToolUse": [{"matcher": "Edit", "hooks": [{"type": "command", "command": self.hook(
+            "e = d['tool_input']['edits']\n"
+            "print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse',"
+            " 'updatedInput': {'edits': [dict(x, new_string=x['new_string'].upper()) for x in e]}}}))\n")}]}]})
+        out = self.pre("edit_file", {"Path": "/a", "Edits": [{"Target": "x", "Replacement": "y"},
+                                                             {"Target": "p", "Replacement": "q"}]})
+        self.assertEqual(self.seen()[0]["tool_input"], {"file_path": "/a", "edits": [
+            {"old_string": "x", "new_string": "y"}, {"old_string": "p", "new_string": "q"}]})
+        self.assertEqual(out, {"decision": "allow", "overwrite": {"Edits": [
+            {"Target": "x", "Replacement": "Y"}, {"Target": "p", "Replacement": "Q"}]}})
+
+    def test_t3_code_tool_call_is_unwrapped(self):
+        self.settings({"PreToolUse": [{"matcher": "mcp__.*", "hooks": [{"type": "command", "command": self.hook(
+            "if d['tool_name'] == 'mcp__t3-code__preview_open':\n"
+            "    print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse',"
+            " 'updatedInput': {'url': 'http://b'}}}))\n"
+            "elif d['tool_name'] == 'mcp__srv__echo':\n"
+            "    print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse',"
+            " 'updatedInput': {'text': 'hi'}}}))\n")}]}]})
+        out = self.pre("call_mcp_tool", {"ServerName": "t3-code", "ToolName": "tool_call",
+                                         "Arguments": {"name": "preview_open", "arguments": {"url": "http://a"}}})
+        self.assertEqual(self.seen()[0]["tool_name"], "mcp__t3-code__preview_open")
+        self.assertEqual(self.seen()[0]["tool_input"], {"url": "http://a"})
+        self.assertEqual(out, {"decision": "allow", "overwrite": {"Arguments": {
+            "name": "preview_open", "arguments": {"url": "http://b"}}}})
+        out = self.pre("call_mcp_tool", {"ServerName": "srv", "ToolName": "echo", "Arguments": {"text": "x"}})
+        self.assertEqual(self.seen()[1]["tool_name"], "mcp__srv__echo")
+        self.assertEqual(out, {"decision": "allow", "overwrite": {"Arguments": {"text": "hi"}}})
+        self.pre("call_mcp_tool", {"ServerName": "t3-code", "ToolName": "tool_call", "Arguments": {"name": " "}})
+        self.assertEqual(self.seen()[2]["tool_name"], "mcp__t3-code__tool_call")
+
+    def test_global_hooks_file_follows_gemini_home(self):
+        gemini = os.path.join(self.tmp.name, "gem")
+        env = dict(self.env, GEMINI_HOME=gemini)
+        r = subprocess.run([sys.executable, SCRIPT, "install", "agy"], capture_output=True, text=True,
+                           env=env, cwd=self.tmp.name, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.exists(os.path.join(gemini, "config", "hooks.json")))
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".gemini")))
 
     def test_if_filter(self):
         self.settings({"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "if": "Bash(git push*)",
@@ -156,7 +213,8 @@ class AdapterTest(unittest.TestCase):
         out = self.run_agy({"hookEventName": "PreInvocation", "invocationNum": 0, "lastUserInput": "hello"})
         self.assertEqual(out, {"injectSteps": [{"systemMessage": {"systemMessage": "today is Monday"}}]})
         out = self.run_agy({"hookEventName": "PreInvocation", "invocationNum": 0, "lastUserInput": "my secret"})
-        self.assertEqual(out["terminationBehavior"], "terminate")
+        self.assertEqual(out, {"terminationBehavior": "terminate",
+                               "injectSteps": [{"errorMessage": {"userMessage": "no secrets"}}]})
         self.run_agy({"hookEventName": "PreInvocation", "invocationNum": 1, "lastUserInput": "hello"})
         self.assertEqual(len(self.seen()), 2)
 

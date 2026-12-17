@@ -211,6 +211,14 @@ class OpenCodeBridgeTest(unittest.TestCase):
             {"updatedInput": {"filePath": "/rewritten.md", "oldString": "OLD", "newString": "NEW"}},
         )
 
+    def test_permissions_deny(self):
+        self.settings({}, extra={"disableAllHooks": True,
+                                 "permissions": {"deny": ["Bash(bw:*)", "Edit(*.env)"]}})
+        out = self.pre("shell", {"command": "cd x && /opt/homebrew/bin/bw get"})
+        self.assertEqual(out, {"decision": "deny", "reason": "blocked by permissions.deny: Bash(bw:*)"})
+        self.assertEqual(self.pre("edit", {"filePath": "/p/.env", "oldString": "a", "newString": "b"})["decision"], "deny")
+        self.assertEqual(self.pre("shell", {"command": "echo bw"}), {})
+
     def test_if_filter(self):
         self.settings({
             "PreToolUse": [{
